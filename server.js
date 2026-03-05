@@ -1,6 +1,8 @@
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -8,42 +10,108 @@ const __dirname = path.dirname(__filename);
 // Set NODE_ENV in the environment
 const isProduction = process.env.NODE_ENV === 'production' || !process.env.VITE_DEV_SERVER_URL;
 
+// Rate limiter configuration
+const createRateLimiter = () => rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100, // Limit each IP to 100 requests per windowMs
+  message: {
+    error: 'Too many requests',
+    message: 'You have exceeded the rate limit. Please try again later.',
+    retryAfter: '900 seconds'
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+// Stricter rate limiter for API endpoints
+const createApiRateLimiter = () => rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 50, // Limit each IP to 50 requests per windowMs for API
+  message: {
+    error: 'Too many API requests',
+    message: 'API rate limit exceeded. Please try again later.',
+    retryAfter: '900 seconds'
+  },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
 async function createApp() {
   const app = express();
 
-  // Security middleware - Add comprehensive Content Security Policy headers
+  // Trust proxy for proper IP detection behind reverse proxies
+  app.set('trust proxy', 1);
+
+  // Security middleware - Helmet for comprehensive security headers
+  app.use(helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'", "https://*.googleapis.com"],
+        styleSrc: ["'self'", "'unsafe-inline'", "https://*.googleapis.com"],
+        imgSrc: ["'self'", "data:", "https:", "blob:"],
+        fontSrc: ["'self'", "https:", "data:"],
+        connectSrc: ["'self'", "https://api.github.com", "https://huggingface.co", "https://chat.quazfenton.xyz"],
+        frameSrc: ["'self'", "https://chat.quazfenton.xyz", "https://*.github.com", "https://*.huggingface.co", "https://quazfenton.github.io"],
+        frameAncestors: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
+        upgradeInsecureRequests: [],
+      },
+    },
+    crossOriginEmbedderPolicy: true,
+    crossOriginOpenerPolicy: true,
+    crossOriginResourcePolicy: { policy: "same-site" },
+    dnsPrefetchControl: { allow: false },
+    frameguard: { action: 'deny' },
+    hidePoweredBy: true,
+    hsts: {
+      maxAge: 31536000,
+      includeSubDomains: true,
+      preload: true
+    },
+    ieNoOpen: true,
+    noSniff: true,
+    originAgentCluster: true,
+    permittedCrossDomainPolicies: { permittedPolicies: "none" },
+    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
+    xssFilter: true
+  }));
+
+  // Additional manual CSP enhancements
   app.use((req, res, next) => {
-    // Define allowed domains for different resource types
-    const allowedDomains = [
-      "'self'",
-      'https://chat.quazfenton.xyz',
-      'https://*.github.com',
-      'https://*.githubusercontent.com',
-      'https://*.huggingface.co',
-      'https://quazfenton.github.io',
-    ].join(' ');
+    // Add reporting URI if configured
+    const cspReportUri = process.env.CSP_REPORT_URI;
+    if (cspReportUri) {
+      res.setHeader('Content-Security-Policy-Report-Only', 
+        `default-src 'self'; report-uri ${cspReportUri}`);
+    }
+    next();
+  });
 
-    const cspDirectives = [
-      `default-src 'self'`,
-      `frame-src ${allowedDomains}`,
-      `script-src 'self' 'unsafe-inline' https://*.googleapis.com`,
-      `style-src 'self' 'unsafe-inline' https://*.googleapis.com`,
-      `img-src 'self' data: https: blob:`,
-      `font-src 'self' https: data:`,
-      `connect-src 'self' https://api.github.com https://huggingface.co https://chat.quazfenton.xyz`,
-      `frame-ancestors 'none'`, // Prevent clickjacking
-      `base-uri 'self'`,
-      `form-action 'self'`,
-      `upgrade-insecure-requests`,
-    ];
+  // Apply rate limiting to all routes
+  app.use(createRateLimiter());
 
-    res.setHeader('Content-Security-Policy', cspDirectives.join('; '));
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'DENY');
-    res.setHeader('X-XSS-Protection', '1; mode=block');
-    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  // Parse JSON bodies with size limit
+  app.use(express.json({ limit: '10mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
+  // Security logging middleware
+  app.use((req, res, next) => {
+    const logEntry = {
+      timestamp: new Date().toISOString(),
+      method: req.method,
+      path: req.path,
+      ip: req.ip,
+      userAgent: req.get('user-agent'),
+      referrer: req.get('referrer')
+    };
+    
+    // Log suspicious requests
+    if (req.path.includes('../') || req.path.includes('..\\')) {
+      console.warn('SECURITY: Potential path traversal attempt', logEntry);
+    }
+    
     next();
   });
 
